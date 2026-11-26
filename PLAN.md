@@ -223,7 +223,7 @@ After the MVP, roughly in order of value:
 
 ## Repository
 
-The workspace repo ignores `projects/`, so this project has its own git repo, started locally on 2026-11-26 with no commits and no remote yet. Build and test commands and the folder layout are in `README.md`. The Xcode project is generated from `project.yml` and is not checked in.
+The workspace repo ignores `projects/`, so this project has its own git repo, public on GitHub at https://github.com/carimura/ctaudio since 2026-11-26. It is public, so nothing personal goes in: recordings (`probes/takes/`), build output and sound files stay out through `.gitignore`. Build and test commands and the folder layout are in `README.md`. The Xcode project is generated from `project.yml` and is not checked in.
 
 ## Decisions
 
