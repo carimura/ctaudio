@@ -1,0 +1,89 @@
+import Foundation
+
+extension Session {
+    /// Drives the running app the way a person would (add tracks, switch patches, play keys, change the buffer)
+    /// and prints what the engine did. Used with the output muted (`CTSOUNDS_SELFTEST=1`). Exits when done.
+    public func runSelfTest() {
+        setvbuf(stdout, nil, _IONBF, 0)
+        DispatchQueue.global().async { [self] in
+            var failures = 0
+            func onMain<T>(_ body: () -> T) -> T { DispatchQueue.main.sync(execute: body) }
+            func check(_ ok: Bool, _ text: String) {
+                print((ok ? "ok    " : "FAIL  ") + text)
+                if !ok { failures += 1 }
+            }
+            /// Presses keys through the same call the MIDI thread makes, and returns the armed track's meter reading.
+            func strike(_ keys: [UInt8]) -> Float {
+                Thread.sleep(forTimeInterval: 1.0)   // let the previous sound and its meter reading fall away
+                for key in keys { receive(0x90, key, 100) }
+                var loudest: Float = 0
+                for _ in 0..<12 {
+                    Thread.sleep(forTimeInterval: 0.03)
+                    loudest = max(loudest, onMain { self.armedTrackID.flatMap { self.meters[$0] } ?? 0 })
+                }
+                for key in keys { receive(0x80, key, 0) }
+                return loudest
+            }
+            func keys(for patchID: String) -> [UInt8] {
+                switch onMain({ self.library[patchID]?.kind }) {
+                case .drums: return [38]
+                default: return patchID == "bass" ? [36] : [60, 64, 67]
+                }
+            }
+
+            print("keyboards: \(onMain { self.midi.sources })")
+            print("latency: \(onMain { self.latencyDescription })")
+            check(engine.isRunning && onMain { self.engineProblem } == nil, "engine is running")
+            check(onMain { self.library.patches.count } >= 6, "library has the starter patches")
+            check(onMain { self.project.tracks.count == 1 && self.armedTrackID == self.project.tracks[0].id }, "starts with one armed track")
+
+            for patch in onMain({ self.library.patches }) {
+                onMain { _ = self.addTrack(patchID: patch.id) }
+                let level = strike(keys(for: patch.id))
+                check(level > 0.01, "\(patch.name) on a new track sounds (meter \(String(format: "%.2f", level)))")
+            }
+
+            let id = onMain { self.armedTrackID! }
+            onMain { self.setPatch(id, patchID: "strings") }
+            check(strike([60, 64, 67]) > 0.01 && onMain { self.project.tracks.last?.name } == "String Ensemble", "changing a track's patch changes its sound and name")
+            onMain { self.apply(.setMute(id, true)) }
+            check(strike([60]) < 0.005, "a muted track shows no level")
+            onMain { self.apply(.setMute(id, false)); self.apply(.setSolo(self.project.tracks[0].id, true)) }
+            check(strike([60]) < 0.005, "a track is silent while another is soloed")
+            onMain { self.apply(.setSolo(self.project.tracks[0].id, false)) }
+
+            for frames in [64, 256, 128] {
+                onMain { self.setBufferFrames(frames) }
+                check(strike([60, 64, 67]) > 0.01 && engine.isRunning, "still plays after switching the buffer to \(frames)")
+            }
+
+            onMain { self.arm(self.project.tracks[0].id) }
+            _ = engine.takeWorstRenderMs()
+            receive(0xB0, 64, 127)
+            for strike in 0..<24 {   // fast ten-note chords with the pedal down
+                let base = UInt8(36 + (strike * 5) % 36)
+                for i in 0..<10 { receive(0x90, base + UInt8(i * 3), 127) }
+                Thread.sleep(forTimeInterval: 0.06)
+                for i in 0..<10 { receive(0x80, base + UInt8(i * 3), 0) }
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+            receive(0xB0, 64, 0)
+            let worst = engine.takeWorstRenderMs()
+            check(worst < 128.0 / 48, "piano pile-up at buffer 128: slowest buffer \(String(format: "%.3f", worst)) ms of 2.67 allowed")
+
+            onMain { self.engine.audition(file: "GeneralUser-GS.sf2", bank: 128, program: 40) }
+            receive(0x90, 38, 100)
+            Thread.sleep(forTimeInterval: 0.3)
+            onMain { self.engine.stopAudition() }
+            check(strike([60, 64, 67]) > 0.01, "the armed track plays again after auditioning a preset")
+
+            let extra = onMain { self.project.tracks.dropFirst().map(\.id) }
+            onMain { extra.forEach { self.apply(.removeTrack($0)) } }
+            check(onMain { self.project.tracks.count == 1 && self.armedTrackID == self.project.tracks[0].id } && strike([60]) > 0.01,
+                  "after deleting the other tracks the first one is armed and plays")
+
+            print(failures == 0 ? "self-test passed" : "self-test FAILED (\(failures))")
+            exit(failures == 0 ? 0 : 1)
+        }
+    }
+}

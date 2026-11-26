@@ -1,0 +1,6 @@
+.build/
+build/
+CTSounds.xcodeproj/
+.DS_Store
+__pycache__/
+probes/takes/

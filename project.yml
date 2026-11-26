@@ -1,0 +1,30 @@
+# The Xcode project is generated from this file: `xcodegen generate`. It is not checked in.
+name: CTSounds
+options:
+  deploymentTarget:
+    macOS: "27.0"
+  createIntermediateGroups: true
+packages:
+  CTSounds:
+    path: .
+targets:
+  CTSounds:
+    type: application
+    platform: macOS
+    sources: [App]
+    dependencies:
+      - package: CTSounds
+        product: CTSoundsKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.ctsounds.CTSounds
+        PRODUCT_NAME: CTSounds
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.music
+        # Not sandboxed and no hardened runtime: the app reads patch files anywhere, hosts plugins, and launches `claude`.
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: NO
