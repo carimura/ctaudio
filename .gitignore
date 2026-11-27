@@ -4,3 +4,4 @@ CTSounds.xcodeproj/
 .DS_Store
 __pycache__/
 probes/takes/
+App/Info.plist

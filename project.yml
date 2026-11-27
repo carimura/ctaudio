@@ -15,6 +15,27 @@ targets:
     dependencies:
       - package: CTSounds
         product: CTSoundsKit
+    # App/Info.plist is written by xcodegen from these properties; it is not checked in.
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: CTSounds
+        CFBundleShortVersionString: "0.1"
+        CFBundleVersion: "1"
+        LSApplicationCategoryType: public.app-category.music
+        # A project is a folder that the Finder shows as one file, and that opens in this app.
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: CTSounds Project
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
+            LSTypeIsPackage: true
+            LSItemContentTypes: [app.ctsounds.project]
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: app.ctsounds.project
+            UTTypeDescription: CTSounds Project
+            UTTypeConformsTo: [com.apple.package, public.composite-content]
+            UTTypeTagSpecification:
+              public.filename-extension: [ctsounds]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.ctsounds.CTSounds
@@ -22,8 +43,6 @@ targets:
         MARKETING_VERSION: "0.1"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5"
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.music
         # Not sandboxed and no hardened runtime: the app reads patch files anywhere, hosts plugins, and launches `claude`.
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"

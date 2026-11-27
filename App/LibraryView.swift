@@ -10,6 +10,7 @@ struct LibraryView: View {
     /// `CTSOUNDS_SNAPSHOT_IMPORT=<file in the library>` opens the import sheet at launch, for layout pictures.
     @State private var importing = ProcessInfo.processInfo.environment["CTSOUNDS_SNAPSHOT_IMPORT"].map(ImportedFile.init)
     @State private var problem: String?
+    @State private var plugins = PatchLibrary.installedPlugins()
 
     struct ImportedFile: Identifiable {
         let name: String
@@ -33,6 +34,9 @@ struct LibraryView: View {
                                 .frame(width: 18)
                             Text(patch.name).foregroundStyle(Color.white.opacity(0.92)).lineLimit(1)
                             Spacer()
+                            if case .plugin = patch.source {
+                                Image(systemName: "powerplug").foregroundStyle(Color.white.opacity(0.4)).help("Played by a plugin")
+                            }
                         }
                         .font(.system(size: 12))
                         .padding(.horizontal, 12)
@@ -55,15 +59,28 @@ struct LibraryView: View {
                 }
             }
             Rectangle().fill(Theme.line).frame(height: 1)
-            Button { choosingFile = true } label: {
-                Text("Import SoundFont…")
+            Menu {
+                Button("Import SoundFont…") { choosingFile = true }
+                // A plugin patch starts on a new track with the plugin's window open, where its sound is chosen and saved.
+                Section("New patch from a plugin") {
+                    ForEach(plugins) { plugin in
+                        Button(plugin.name) {
+                            if let track = session.newPluginPatch(plugin) { PluginWindows.shared.show(track, session: session) }
+                        }
+                    }
+                    if plugins.isEmpty { Text("No instrument plugins are installed") }
+                }
+            } label: {
+                Text("Add Patch")
                     .font(.system(size: 12))
                     .foregroundStyle(Color.white.opacity(0.92))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
             }
+            .menuIndicator(.hidden)
             .buttonStyle(.plain)
+            .fixedSize()
             .padding(10)
         }
         .background(Theme.header)
@@ -176,6 +193,10 @@ struct SettingsView: View {
             }
             Section("Keyboard") {
                 Text(session.midi.sources.isEmpty ? "No MIDI keyboard connected" : session.midi.sources.joined(separator: ", "))
+                Toggle("Sustain pedal is reversed", isOn: Binding(get: { session.midi.pedalReversed }, set: { session.midi.pedalReversed = $0 }))
+                Text("Turn this on if notes ring with your foot off the pedal and stop when you press it.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

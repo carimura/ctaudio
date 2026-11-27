@@ -8,6 +8,12 @@ public final class MIDIInput {
     /// Names of the keyboards being listened to.
     public private(set) var sources: [String] = []
 
+    /// For a sustain pedal the keyboard reads the wrong way round (a Yamaha FC4A on the KeyLab: down arrives as up).
+    /// Its values are turned over on the way in, so everything after this point, recordings included, has it right.
+    public var pedalReversed = UserDefaults.standard.bool(forKey: "pedalReversed") {
+        didSet { UserDefaults.standard.set(pedalReversed, forKey: "pedalReversed") }
+    }
+
     /// Called on the MIDI thread with the status (channel stripped), the two data bytes, and the event's host time.
     @ObservationIgnored public var onMessage: ((UInt8, UInt8, UInt8, UInt64) -> Void)?
 
@@ -50,7 +56,9 @@ public final class MIDIInput {
             for i in 0..<Int(packet.pointee.wordCount) {
                 let word = words[i]
                 guard word >> 28 == 0x2 else { continue }   // MIDI 1.0 channel voice message
-                let status = UInt8((word >> 16) & 0xF0), d1 = UInt8((word >> 8) & 0x7F), d2 = UInt8(word & 0x7F)
+                let status = UInt8((word >> 16) & 0xF0), d1 = UInt8((word >> 8) & 0x7F)
+                var d2 = UInt8(word & 0x7F)
+                if status == 0xB0, d1 == 64, pedalReversed { d2 = 127 - d2 }
                 // Notes, sustain pedal and mod wheel, pitch bend. The KeyLab's knobs and faders send other
                 // controllers; passing those on would change a track's level with nothing on screen to show it.
                 guard status == 0x80 || status == 0x90 || status == 0xE0 || (status == 0xB0 && (d1 == 64 || d1 == 1)) else { continue }

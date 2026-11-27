@@ -11,7 +11,7 @@ struct TrackRow: View {
         let armed = session.armedTrackID == track.id
         HStack(spacing: 0) {
             TrackHeader(track: track, number: number, armed: armed)
-            BarGrid().background(armed ? Theme.laneArmed : Theme.lane)
+            Lane(track: track).background(armed ? Theme.laneArmed : Theme.lane)
         }
         .frame(height: Theme.rowHeight)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
@@ -42,6 +42,18 @@ struct TrackHeader: View {
                 HStack(spacing: 5) {
                     name
                     Spacer(minLength: 4)
+                    if case .plugin = session.library[track.patchID]?.source {
+                        Button { PluginWindows.shared.show(track.id, session: session) } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color.white.opacity(0.75))
+                                .frame(width: 20, height: 18)
+                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(session.pluginStatus[track.id] != nil)
+                        .help("Open the plugin's window to change this sound")
+                    }
                     LetterButton(letter: "R", on: armed, colour: .red, help: "Arm: the keyboard plays this track") {
                         session.arm(armed ? nil : track.id)
                     }
@@ -107,7 +119,7 @@ struct TrackHeader: View {
                 }
             }
         } label: {
-            Text(session.library[track.patchID]?.name ?? "Missing patch")
+            Text(session.pluginStatus[track.id] ?? session.library[track.patchID]?.name ?? "Missing patch")
                 .font(.system(size: 11))
                 .lineLimit(1)
         }

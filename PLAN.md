@@ -20,12 +20,14 @@ Everything stays MIDI in the MVP: AI layers are notes played by patches, not gen
 Checked on this Mac on 2026-11-26.
 
 - macOS 27.0.1, Xcode 27.1, Swift 6.4. `xcodegen` and `ffmpeg` are installed.
-- The KeyLab Essential 61 mk3 is class-compliant USB MIDI with no onboard sounds, keys 36 to 96, sustain pedal on CC64. It shows up as four MIDI ports: `MIDI` (the keys), `DINTHRU`, `MCU/HUI` (its transport buttons, as DAW-control messages) and `ALV` (Analog Lab control). Only `MIDI` is for playing.
+- The KeyLab Essential 61 mk3 is class-compliant USB MIDI with no onboard sounds, keys 36 to 96, sustain pedal on CC64. It shows up as four MIDI ports: `MIDI` (the keys), `DINTHRU`, `MCU/HUI` (its transport buttons, as DAW-control messages) and `ALV` (Analog Lab control). Only `MIDI` is for playing. With Chad's Yamaha FC4A the sustain pedal arrives the wrong way round (down reads as up), and restarting the keyboard with the pedal plugged in did not change that. Settings has a "Sustain pedal is reversed" switch that turns the values over as they come in, so recordings are stored the right way round. Arturia's MIDI Control Center also has a pedal polarity option under Device Settings, which would fix it for every app; a forum report says it did not help with this pedal.
 - Apple's built-in synths render offline, so audio behaviour can be tested without speakers or a person listening.
 - `AVAudioUnitSampler` is not safe for SoundFonts. It loads GeneralUser GS, but playing that bank's piano or string ensemble crashes the process inside Apple's code, live and offline. Guitar, bass and the drum kits play. Apple's other built-in synth, `AUMIDISynth`, plays all of them without crashing but cannot keep up with dense live playing (see M0 results), so sound banks play through TinySoundFont instead.
 - The Logic, GarageBand and Sunday Keys sampler instruments on disk are a dead end. Of 1,967 `.exs` files, 5 are in the older format the sampler reads (individual WAV samples). The rest use a newer format with consolidated `.caf` samples and fail to load, including all 819 Sunday Keys instruments. Those sounds only play inside Logic and MainStage.
 - Hosting plugins works. Probe: Analog Lab V (an Audio Unit instrument) instantiated in 0.9 s, played in an offline render, and exposes its own window and a saveable state. It does not expose a preset list to the host, so a sound is chosen in its own browser and then captured.
 - Analog Lab V is the only third-party instrument plugin installed today.
+- Analog Lab V inside the app (M2, 2026-11-26): loads in 0.6 to 0.7 s; a note stamped for a sample sounds 179 samples later (its own attack; Apple's DLS synth through the same path is 4 samples late); saving its state twice gives identical data (43 KB), and a second copy loaded from that state reports the same state back. Under the ten-note pile-up at a 128-frame buffer its slowest buffer took 1.5 ms of the 2.67 available, against 0.17 ms for the SoundFont piano. It never asked the host for the tempo while playing its starting sound.
+- A plugin left loaded when the process exits crashes it: Analog Lab aborts in its own shutdown code if its window is open, and the audio thread crashes inside it if it is still rendering. Both were seen and are fixed by the exit rule below.
 - The AI path works on the Claude Code login with no API key. Probe: headless `claude` (v2.1.332, built-in tools off, one test MCP tool, API key variables removed) was asked for a one-bar snare roll that builds, with a kick on each beat and a crash on the next downbeat. It made one tool call with 30 correct notes: 16ths into 32nds, velocity rising from 50 to 127. About 9 s on Sonnet at low effort, nearly all of it model time.
 - macOS 27 deprecates the non-throwing `AVAudioEngine.connect` calls in favour of `connectNode(_:to:format:)`, and adds `connectMIDI(...eventListProvider:)`. The second one is unevaluated and may simplify MIDI scheduling.
 
@@ -74,31 +76,35 @@ Native Swift app, this Mac only, not sandboxed (it reads patch files from anywhe
 |---|---|---|
 | UI shell | SwiftUI (toolbar, sidebars, inspectors, document handling) | Least code for standard Mac chrome |
 | Timeline and piano roll | Custom AppKit views with Core Animation layers | Direct mouse tracking, scroll and zoom; the playhead is its own layer so it moves without redrawing notes |
-| Audio | `AVAudioEngine`, one instrument node per track into a mixer, limiter on the master | Built in, low latency, offline rendering for export and tests |
+| Audio | `AVAudioEngine`: one instrument node per track into a mixer, then Apple's peak limiter at its shortest attack, then the output | Built in, low latency, offline rendering for export and tests. The limiter delays everything by 0.5 ms, which is the price of protecting the mix when several tracks sound at once |
 | Patches | Two kinds: SoundFonts (`.sf2`) in TinySoundFont, a small MIT-licensed C synth built into the app, and hosted Audio Unit instrument plugins | Sound banks are instant and free; plugins are where the great sounds are. Both are an engine node that takes MIDI |
 | MIDI in | CoreMIDI directly | A few dozen lines; no dependency |
-| Playback | Our own lookahead scheduler handing each instrument time-stamped events: our SoundFont node splits its buffer at the event's sample, plugins get `scheduleMIDIEventBlock` | See below |
+| Playback | Our own lookahead scheduler handing each instrument time-stamped events through one queue type (the "port" in `ctsf.h`). Each buffer takes out the events that fall inside it: the SoundFont synth splits its buffer at each event's sample, and a plugin is given each event with its sample offset just before it is asked for the buffer | See below |
 | AI | The installed `claude` CLI run headless as a subprocess on Chad's Claude Code login; the app exposes its tools to it as a local MCP server | Uses the subscription, no API key in the app. See below |
 | Project build | Swift package for model, engine and AI (testable with `swift test`), thin app target generated by `xcodegen` | Fast command-line build and test loop |
 
 ### Why our own scheduler instead of `AVAudioSequencer`
 
-`AVAudioSequencer` keeps its own copy of the tracks, so every edit would have to be mirrored into it, and its looping is per track. A scheduler that reads our model directly is roughly 200 lines and gives: edits that take effect while playing, one cycle region for all tracks, metronome and count-in, and the same code path for offline export. It wakes every few milliseconds and schedules the next ~50 ms of events at exact sample positions, so timer jitter does not reach the audio. M0 measured this: see below.
+`AVAudioSequencer` keeps its own copy of the tracks, so every edit would have to be mirrored into it, and its looping is per track. A scheduler that reads our model directly gives: edits that take effect while playing, one cycle region for all tracks, metronome and count-in, and the same code path for offline export. Built in M3 (`Transport.swift`, about 200 lines): every 5 ms it hands the engine the next 100 ms of notes, each stamped with the host time it should sound at, so the timer's jitter never reaches the audio.
 
 Rules that came out of M0:
 
-- The transport counts samples, not wall-clock time.
+- Nothing is timed by waking up at the right moment. Every scheduled message carries a time stamp, and each audio buffer places it on a sample using the buffer's own time stamp. Live, the clock is the host clock; offline, sample counts stand in for it, so a bounce is exact. Measured through the real engine offline: notes a beat apart land exactly 24,000 samples apart, and a two-beat cycle repeats exactly every 48,000.
 - Every instrument runs at the hardware sample rate.
 - A buffer change is a full stop and restart. A paused engine goes silent if the buffer grows.
 - The SoundFont synth's audio code never allocates and never waits. Voices and channels are allocated up front, and MIDI reaches the audio thread through a queue that thread only try-locks.
 - Sound banks play at -12 dB into a soft limiter. Loudness comes from the speaker volume, not from running the synth hot.
 - Do not put `AUMIDISynth` back in the live path. Besides the stalls above, it forgets its SoundFont after any engine stop and plays sine tones until replaced with a new instance.
+- Plugins are driven from our own audio callback (an `AVAudioSourceNode` that calls the plugin's render block), not attached to the engine as nodes. That gives plugins the same queue, the same sample-exact timing live and offline, and the same stop behaviour as sound banks. Stopping releases held keys one by one as well as sending "all notes off", which not every plugin obeys.
+- Plugins survive a buffer or device change: they are kept and set up again at the new sample rate, not reloaded.
+- Before the app exits, in this order: close plugin windows (letting go of the plugin's view), stop the engine, let go of every plugin. Quitting does this; so do the self-test and the picture run. Two things were found holding a plugin past that point, each enough to crash the quit: the window keeps the view that has the keyboard (usually the plugin's) until told to drop it, and SwiftUI can keep a hosting view, and whatever its views refer to, alive after it leaves the window. So the bar above the plugin gets a model of its own that refers to nothing else.
+- Our bar sits above the plugin's controls in the window, never over them. A title-bar accessory looked right but covered the top 36 points of Analog Lab, which is where its menu and sound browser buttons are. The window is sized to the plugin's view plus the bar and follows the plugin when it resizes itself.
 
 ### Live playing and recording
 
 - KeyLab events go from the CoreMIDI callback straight to the armed track's instrument. The UI thread is not in that path.
-- I/O buffer set to 128 frames. Target: under 10 ms from key to sound, measured in M0.
-- Recording stores each event with its CoreMIDI timestamp converted to a transport position, minus output latency, so notes land where they were heard.
+- I/O buffer set to 128 frames. Key to speaker is 6.2 to 8.8 ms on the MacBook speakers (5.7 to 8.3 before the limiter's 0.5 ms).
+- Recording stores each event with its CoreMIDI time stamp converted to a transport position, minus the output's own delay (the device's reported latency plus the limiter), so notes land where they were heard. That delay figure is the device's claim, not a measurement; a loopback test through the Scarlett would check it.
 - Recorded: notes, sustain (CC64), pitch bend, mod wheel (CC1).
 
 ## Data model
@@ -111,9 +117,9 @@ Value types, times in ticks at 960 per quarter note.
 - **Note**: start, length, pitch, velocity.
 - **Patch**: id, display name, kind (melodic or drums), playable range, drum map for drum kits (General MIDI layout unless changed), and a source: either sound-bank file + bank + program, or plugin id + saved plugin state.
 
-All changes go through one command layer (`apply(edit)`), used by the UI, the AI tools and tests alike. Undo is a stack of project snapshots, cheap at MIDI sizes. One AI request is one undo step.
+All changes go through one command layer (`apply(edit)`), used by the UI, the AI tools and tests alike. Undo is a stack of project snapshots, cheap at MIDI sizes; a fader drag counts as one step. One AI request is one undo step.
 
-Saved as a `.ctsounds` package containing `project.json`. Readable, diffable, and editable by an agent outside the app.
+Saved as a `.ctsounds` package containing `project.json`. Readable, diffable, and editable by an agent outside the app. There is no Save command: every change is written within a third of a second, and the app reopens the last project. New projects go in `~/Music/CTSounds/` unless another place is chosen.
 
 ## Patches
 
@@ -129,8 +135,10 @@ One patch list, two kinds of patch. Projects refer to patches by id.
 
 **Plugin patches** are the route to great sounds.
 
-- Any installed Audio Unit instrument can back a patch. "New patch from plugin" opens the plugin's own window; pick or shape a sound there, then save. The patch stores the plugin's state, so recalling it later needs no window.
-- The same plugin can back many patches (a piano, a string pad, a bass, all from Analog Lab V), each loaded as its own instance on its own track.
+- Any installed Audio Unit instrument can back a patch. "Add Patch" in the library lists the installed plugins; choosing one adds a patch and a track playing it and opens the plugin's own window. Pick or shape a sound there, name it in the bar above the plugin, and press Save. The patch stores the plugin's state, so recalling it later needs no window.
+- "Save as New Patch" in the same bar adds the current sound as another patch and moves the track onto it, so one session in the plugin's browser can fill the library. The slider button on a plugin track reopens the window.
+- The state is the plugin's own (what an `.aupreset` file holds), kept as `<patch id>.aupreset` beside `patches.json`. The sound belongs to the patch, not to the track: Save changes it for every track and project that uses the patch, from the next time they load. Closing the window, or quitting, with a sound that differs from the saved one asks whether to keep it.
+- The same plugin can back many patches (a piano, a string pad, a bass, all from Analog Lab V), each loaded as its own instance on its own track. Plugins load in the background (the track says "Loading…") and run inside the app's own process, at -6 dB to sit with the sound banks.
 - Analog Lab V covers keys, strings, basses and synths today. It is weak on acoustic drums and guitar; those need a sample-based plugin installed alongside it. Which one is chosen in M2 by ear.
 - Each plugin patch needs its kind, range and drum map filled in once, since AI reads them. Drum plugins default to the General MIDI layout.
 
@@ -184,15 +192,25 @@ Notes go to and from the model as plain rows, one note per line: bar, beat, pitc
 Each ends with something to try at the keyboard.
 
 - **M0 Probes** (throwaway code in `probes/`). Done 2026-11-26. Measured results are in "M0 results" above. Chad's verdict on playing, after the switch to TinySoundFont: "it worked great". He recorded a take and said to move on. He has not said whether the AI parts sound musical; that stays open until M6 and does not block the milestones before it.
-- **M1 Play**. App shell, patch library with six starter SoundFont patches and import, tracks with patch picker and mixer controls, KeyLab plays the armed track. Built 2026-11-26, waiting for Chad's hands-on check. What is there:
+- **M1 Play**. App shell, patch library with six starter SoundFont patches and import, tracks with patch picker and mixer controls, KeyLab plays the armed track. Done 2026-11-26; Chad: "all looks good". What is there:
   - Tracks with name (double-click to rename), patch menu, arm, mute, solo, fader, pan knob and level meter. One track is armed at a time and the keyboard plays it. The arrange lanes are drawn but empty until M3.
   - Patch library panel: double-click a patch for a new track. "Import SoundFont…" copies the file in and lists its presets; clicking a preset plays it from the keyboard before anything is added.
   - Settings: buffer size, with the key-to-speaker delay it gives.
   - Checked by 8 unit tests (`swift test`: edits, patch library, a note landing on its stamped sample, the limiter, and mute, solo, pan and fader through the real engine rendering offline) and by the app's own muted self-test (`CTSOUNDS_SELFTEST=1`: every starter patch sounds on a new track, patch change, mute, solo, three buffer changes, a ten-note pile-up at 0.18 ms for the slowest buffer, preset audition, deleting tracks).
   - Not in M1: tracks are not remembered between launches (save and open is M3), and there is no undo yet (M4). The limiter is per instrument for now; a limiter on the whole mix comes with playback in M3, when several tracks first sound at once.
-- **M2 Plugin patches**. Host Audio Unit instruments, show the plugin window, save and recall state as patches. Build a first set of great-sounding patches from Analog Lab V and pick a drum and guitar plugin.
-- **M3 Record and play back**. Transport, metronome, count-in, record to a clip, scheduler playback, cycle region, save and open, limiter on the whole mix.
-- **M4 Arrange**. Select, move, trim, split, copy, paste, duplicate, delete; snap to grid; zoom; undo and redo.
+- **M3 Record and play back**. Built 2026-11-26, ahead of M2 because Chad asked to record. Chad after trying it: "so far works great". What is there:
+  - Transport in the toolbar: go to start, play/stop, record, a bar.beat display, tempo (click to edit), cycle and metronome switches. Keys: Space play/stop, R record, Return go to start, C cycle, K metronome, Delete removes the selected clip.
+  - Record puts a clip on the armed track after a one-bar count-in, starting at the bar the playhead is in. Stopping returns the playhead to where recording began. A key struck up to a sixteenth early on the downbeat is moved onto it; other count-in notes are dropped. Clips cover whole bars.
+  - Clips are drawn in the lanes with a miniature of their notes; a red band grows while recording. Click a clip to select it. Click the ruler to move the playhead, drag in it to set the cycle region. Two-finger scroll moves the timeline, pinch or Cmd-scroll zooms, and the view follows the playhead.
+  - Projects save themselves and reopen at launch; File has New Project, Open and Save As. Undo and redo (pulled forward from M4, since a take can now be lost). Limiter on the whole mix.
+  - Checked by 14 unit tests (adding: which notes play when, clip trimming, recording into a clip, save and open, and playback and cycling through the real engine offline, exact to the sample) and by the app's muted self-test, which now records a take with a key on each beat (they land within 4 ticks, about 2 ms), plays it back, undoes and redoes it, reloads the project from its file, and loops a cycle.
+  - Not yet: recording while the cycle is on (it records straight through), punching in during playback, and moving or trimming clips (M4).
+- **M2 Plugin patches**. Built 2026-11-26; waiting for Chad's hands-on check, which is also where the first set of Analog Lab patches gets made. What is there: everything under "Plugin patches" above.
+  - Checked by 17 unit tests (adding: a plugin patch through the real engine offline, with Apple's DLS synth standing in, lands its note on the stamped sample, lets go of a held key when playback stops, comes back with its saved state on a second track, and a missing plugin says so; an unreadable patch list is set aside instead of written over) and by the app's muted self-test, which now loads Analog Lab V into the running engine, plays it, saves its sound as a new patch, loads that on a second track, and changes the buffer under it. The picture run opens the plugin window and then quits the way a person does; that is how the exit crashes were found.
+  - Not checked: how the plugin's own controls look and behave in our window (the picture comes out black where the plugin draws), and anything by ear.
+  - Not yet: the plugin is not told the tempo or where the playhead is, so tempo-synced arpeggios and delays run at the plugin's own tempo. The usual host hook was tried and Analog Lab's starting sound never called it, so this needs an arpeggiated sound and ears to get right. A sound changed and left unsaved after its window is closed is not asked about again at quit.
+  - Still to pick, by ear: a drum plugin and a guitar plugin (see open question 1).
+- **M4 Arrange**. Move, trim, split, copy, paste, duplicate; snap to grid. (Selecting and deleting a clip, zoom, and undo and redo arrived with M3.)
 - **M5 Piano roll**. View notes; move, resize, draw, delete, set velocity; quantize. Drum clips label rows by drum name.
 - **M6 AI**. Prompt bar, tool loop, proposals with audition and accept/reject, add-a-layer.
 - **M7 Export**. Bounce full mix or cycle region to WAV and M4A, per-track stems, MIDI file export.
@@ -206,15 +224,16 @@ After the MVP, roughly in order of value:
 
 ## Testing
 
-- Model, commands, scheduler and AI tool handlers: unit tests in the Swift package.
+- Model, commands, scheduler and AI tool handlers: unit tests in the Swift package (17 as of M2).
 - Audio: offline renders asserted on (a note at beat 2 produces sound at the right sample; a muted track is silent; an export has the expected length).
 - UI: built and driven by hand at each milestone, with screenshots. The app can save a picture of its own windows (`CTSOUNDS_SNAPSHOT=<file.png>`), which works where screen capture is not permitted.
 - The whole app: `CTSOUNDS_SELFTEST=1` runs it muted through a script that uses the same calls as the UI and the MIDI thread, and prints ok or FAIL for each step.
+- Both of those runs work in a throwaway project and a throwaway patch library (holding a link to the starter SoundFont), removed on exit. Check the exit code as well as the output: a crash on the way out prints nothing.
 
 ## Risks
 
 - **Sound-bank engine.** Settled in M0: both Apple synths failed (`AVAudioUnitSampler` crashed on two presets, `AUMIDISynth` stalls under dense playing), so sound banks play through TinySoundFont, 2,000 lines of C we can read and fix. What is left: it caps at 256 voices (when full, a new note takes over the voice furthest into its release, and is dropped if none is releasing); and it has no reverb, chorus or modulators. The app's engine already renders offline through the same synth (the tests use it), so a bounce in M7 will sound like playing; only the throwaway renderer in `probes` still uses `AUMIDISynth`.
-- **Plugin behaviour.** A hosted plugin can be slow to load, crash, or behave differently in offline export. Load plugins out of process where they allow it, and test export with Analog Lab V in M2.
+- **Plugin behaviour.** Plugins run inside the app's process, so a plugin that crashes takes the app with it; the project is saved within a third of a second of every change, so little is lost. Out-of-process loading was not tried: it costs time on every buffer and puts the plugin's window in another process. Analog Lab V plays through the offline engine, which is the path export will use. It is heavy next to a sound bank (see the facts above): several busy plugin tracks at once may need a 256-frame buffer.
 - **Scheduler timing.** Measured sample-accurate in M0. Kept honest by sample-position assertions in offline renders.
 - **AI wait time.** Measured in M0: about 9 s for a one-bar roll, 26 to 31 s for drums plus bass over 8 bars, 5 to 8 s for a follow-up tweak. AI is the one part of the app that is not instant, so it never blocks: it runs in the background, and each layer appears as soon as it is written.
 - **AI musical quality.** The roll was correct; taste on longer parts is untested. M0 tests it, and proposals make a miss cost one keypress.
@@ -232,8 +251,10 @@ Made with Chad on 2026-11-26.
 - AI layers are MIDI only in the MVP. That includes drum grooves, rolls and builds, and bass lines.
 - AI uses Chad's Claude subscription through the local Claude Code CLI. No API key in the app. API-key mode is added if the app is ever shared.
 - Start on SoundFonts, with plugin hosting inside the MVP (M2) as the route to great sounds.
+- Plugin sounds are saved in patches, as planned, not in each track. A track's plugin can therefore sound different from its patch until the project is next opened; the window asks before that is lost.
+- Recording (M3) was built before plugin hosting (M2). Chad asked on 2026-11-26 whether he could record yet, then said to move on to the next phase; recording was taken to be the phase he meant. Plugins follow.
 
 ## Open questions
 
-1. Which plugin for acoustic drums, and which for guitar? Decided in M2 by ear.
+1. Which plugin for acoustic drums, and which for guitar? By ear. Candidates from a quick search on 2026-11-26 (prices from round-up articles, not checked with the makers): drums, MT Power DrumKit 2 (free, Audio Unit) to start, then EZdrummer 3 or Addictive Drums 2 (about $179) if it falls short; guitar, Spitfire LABS (free; Audio Unit support not confirmed) to start, then Native Instruments Session Guitarist (about $99, runs inside Kontakt) or MusicLab RealGuitar (about $199, acoustic). Any Audio Unit instrument he installs shows up under Add Patch.
 2. Default AI model and effort: faster and plainer, or slower and more musical? Decided in M0 by ear.

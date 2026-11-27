@@ -1,4 +1,4 @@
-import Foundation
+import AVFoundation
 import Observation
 import CTSF
 
@@ -19,6 +19,12 @@ public final class PatchLibrary {
         public var kind: Patch.Kind { bank == 128 ? .drums : .melodic }
     }
 
+    /// An instrument plugin (Audio Unit) installed on this Mac.
+    public struct Plugin: Identifiable, Hashable {
+        public let name: String, subType: String, manufacturer: String
+        public var id: String { manufacturer + subType }
+    }
+
     public static let defaultFolder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("CTSounds/Patches")
 
@@ -34,7 +40,11 @@ public final class PatchLibrary {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: index), let saved = try? JSONDecoder().decode([Patch].self, from: data) {
             patches = saved
-        } else if FileManager.default.fileExists(atPath: folder.appendingPathComponent(Self.starterFile).path) {
+            return
+        }
+        // A list that is there but cannot be read (damaged, or written by a newer build) is set aside, not written over.
+        try? FileManager.default.moveItem(at: index, to: folder.appendingPathComponent("patches (unreadable \(Int(Date().timeIntervalSince1970))).json"))
+        if FileManager.default.fileExists(atPath: folder.appendingPathComponent(Self.starterFile).path) {
             patches = Self.starters.map {
                 Patch(id: $0.id, name: $0.name, kind: $0.bank == 128 ? .drums : .melodic,
                       source: .soundFont(file: Self.starterFile, bank: $0.bank, program: $0.program))
@@ -107,8 +117,57 @@ public final class PatchLibrary {
 
     public func remove(_ id: String) {
         patches.removeAll { $0.id == id }
+        try? FileManager.default.removeItem(at: stateFile(id))
         save()
     }
+
+    // MARK: Plugin patches
+
+    /// The instrument plugins from other makers installed on this Mac, by name. (Apple's own are plain system synths.)
+    public static func installedPlugins() -> [Plugin] {
+        let instruments = AudioComponentDescription(componentType: kAudioUnitType_MusicDevice, componentSubType: 0,
+                                                    componentManufacturer: 0, componentFlags: 0, componentFlagsMask: 0)
+        return AVAudioUnitComponentManager.shared().components(matching: instruments)
+            .filter { $0.manufacturerName != "Apple" }
+            .map { Plugin(name: $0.name, subType: fourCC($0.audioComponentDescription.componentSubType),
+                          manufacturer: fourCC($0.audioComponentDescription.componentManufacturer)) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Adds a patch under a new id made from its name. A plugin patch plays the plugin's own starting sound until
+    /// `savePluginState` gives it one.
+    @discardableResult
+    public func addPatch(name: String, kind: Patch.Kind, source: Patch.Source) -> Patch {
+        let stem = String(name.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" })
+        var id = stem, copy = 2
+        while self[id] != nil {
+            id = "\(stem)-\(copy)"
+            copy += 1
+        }
+        let patch = Patch(id: id, name: name, kind: kind, source: source)
+        patches.append(patch)
+        save()
+        return patch
+    }
+
+    public func update(_ id: String, name: String, kind: Patch.Kind) {
+        guard let i = patches.firstIndex(where: { $0.id == id }) else { return }
+        patches[i].name = name
+        patches[i].kind = kind
+        save()
+    }
+
+    /// The sound a plugin patch was saved with, in the plugin's own terms. Nil until one has been saved.
+    public func pluginState(of id: String) -> [String: Any]? {
+        (try? Data(contentsOf: stateFile(id))).flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) } as? [String: Any]
+    }
+
+    public func savePluginState(_ state: [String: Any], of id: String) {
+        try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0).write(to: stateFile(id), options: .atomic)
+    }
+
+    /// Audio Unit preset files hold exactly this state, so the file can also be opened by other hosts.
+    private func stateFile(_ id: String) -> URL { folder.appendingPathComponent("\(id).aupreset") }
 
     private func save() {
         let encoder = JSONEncoder()
